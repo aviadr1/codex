@@ -1,5 +1,6 @@
 mod activation;
 mod git;
+mod versions;
 
 use self::activation::activate_marketplace_root;
 use self::activation::installed_marketplace_metadata_matches;
@@ -269,8 +270,9 @@ fn upgrade_configured_git_marketplace(
     )?;
     let destination = install_root.join(&marketplace.name);
     let previous_snapshot = read_installed_marketplace_snapshot(&destination, &marketplace.name);
-    if validate_marketplace_root(&destination)
-        .is_ok_and(|marketplace_name| marketplace_name == marketplace.name)
+    let valid_install = validate_marketplace_root(&destination)
+        .is_ok_and(|marketplace_name| marketplace_name == marketplace.name);
+    if valid_install
         && installed_marketplace_metadata_matches(&previous_snapshot, marketplace, &remote_revision)
     {
         return Ok(None);
@@ -284,7 +286,7 @@ fn upgrade_configured_git_marketplace(
     };
     // An unchanged checkout will declare the same name. Keep one rejection per
     // marketplace outside its untrusted checkout, without persisting the source URL.
-    let rejection = match mode {
+    let automatic_check = match mode {
         PluginGitMode::Manual => None,
         PluginGitMode::Automatic => {
             let path = codex_home
@@ -304,12 +306,21 @@ fn upgrade_configured_git_marketplace(
             Some((path, inputs))
         }
     };
-    if let Some((path, inputs)) = &rejection
+    if let Some((path, inputs)) = &automatic_check
         && let Ok(contents) = std::fs::read(path)
         && let Ok(cached) = serde_json::from_slice::<MarketplaceNameMismatch>(&contents)
         && cached.inputs == *inputs
     {
         return Err(name_mismatch(&cached.found_name));
+    }
+
+    // A manual upgrade must still be able to pick up edits published at the same version.
+    if valid_install
+        && let Some((_, inputs)) = &automatic_check
+        && let Some(installed) = previous_snapshot.installed_revision(marketplace)
+        && versions::unchanged(codex_home, &destination, resolved_source, inputs, installed)
+    {
+        return Ok(None);
     }
 
     let reference = previous_snapshot.git_reference(&destination, marketplace, resolved_source);
@@ -328,7 +339,7 @@ fn upgrade_configured_git_marketplace(
     if marketplace_name != marketplace.name {
         let error = name_mismatch(&marketplace_name);
         // HEAD may have moved since ls-remote. Only cache the revision we validated.
-        if let Some((path, inputs)) = rejection
+        if let Some((path, inputs)) = automatic_check
             && activated_revision.as_str() == inputs.revision.as_ref()
             && !has_symlinked_marketplace_manifest(staged_dir.path())
             && let Ok(contents) = serde_json::to_string_pretty(&MarketplaceNameMismatch {

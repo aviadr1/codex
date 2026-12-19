@@ -86,6 +86,85 @@ fn git_release(stdout: &[u8]) -> Option<(u32, u32, u32)> {
     ))
 }
 
+/// Fetch a single tree and materialize only regular manifest files in a disposable
+/// worktree. Keep all Git state out of the installed snapshot and the launch project.
+pub(super) fn fetch_manifests(
+    codex_home: &Path,
+    source: &str,
+    revision: &str,
+    paths: &std::collections::BTreeSet<PathBuf>,
+) -> Result<MarketplaceStagingDir, String> {
+    if !matches!(revision.len(), 40 | 64) || !revision.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid marketplace revision".into());
+    }
+    let command = || {
+        let mut git = git_command(PluginGitMode::Automatic);
+        git.args([
+            "-c",
+            "remote.origin.promisor=true",
+            "-c",
+            "remote.origin.partialclonefilter=blob:none",
+        ])
+        .arg("-c")
+        .arg(format!("remote.origin.url={source}"));
+        git
+    };
+    let run = |cmd: &mut Command| {
+        let context = "git marketplace version check";
+        let output = run_git_command_with_timeout(cmd, context, MARKETPLACE_UPGRADE_GIT_TIMEOUT)?;
+        ensure_git_success(&output, context)?;
+        Ok::<_, String>(output.stdout)
+    };
+    let mut fetch = command();
+    let repo = crate::configure_trusted_git_repository(&mut fetch, codex_home)?;
+    run(fetch.args([
+        "fetch",
+        "--quiet",
+        "--depth=1",
+        "--filter=blob:none",
+        "--no-tags",
+        "--no-recurse-submodules",
+        "--no-write-fetch-head",
+        "origin",
+        revision,
+    ]))?;
+
+    let worktree =
+        MarketplaceStagingDir::new(&codex_home.join(".tmp")).map_err(|err| err.to_string())?;
+    std::fs::create_dir(worktree.path()).map_err(|err| err.to_string())?;
+    let git = || {
+        let mut cmd = command();
+        cmd.env("GIT_DIR", repo.path())
+            .env("GIT_WORK_TREE", worktree.path())
+            .arg("--literal-pathspecs");
+        cmd
+    };
+    // Batch literal paths to bound both command length and captured ls-tree output.
+    let candidates = paths.iter().collect::<Vec<_>>();
+    for group in candidates.chunks(20) {
+        let listing = run(git().args(["ls-tree", "-z", revision, "--"]).args(group))?;
+        let mut files = Vec::new();
+        for line in listing.split(|&b| b == 0).filter(|line| !line.is_empty()) {
+            let (info, name) = std::str::from_utf8(line)
+                .map_err(|e| e.to_string())?
+                .split_once('\t')
+                .ok_or("invalid marketplace tree entry")?;
+            if !(info.starts_with("100644 blob ") || info.starts_with("100755 blob "))
+                || !paths.contains(Path::new(name))
+            {
+                return Err("expected a regular marketplace manifest".into());
+            }
+            files.push(name);
+        }
+        if !files.is_empty() {
+            run(git()
+                .args(["restore", "--worktree", "--source", revision, "--"])
+                .args(files))?;
+        }
+    }
+    Ok(worktree)
+}
+
 pub(super) struct CloneReference<'a> {
     pub(super) git_dir: PathBuf,
     pub(super) installed_revision: &'a str,
