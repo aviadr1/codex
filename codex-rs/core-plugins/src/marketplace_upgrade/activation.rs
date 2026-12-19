@@ -74,6 +74,14 @@ pub(super) fn installed_marketplace_metadata_matches(
 }
 
 impl InstalledMarketplaceSnapshot {
+    pub(super) fn installed_revision(
+        &self,
+        marketplace: &ConfiguredGitMarketplace,
+    ) -> Option<&str> {
+        let revision = self.metadata.as_ref()?.revision.as_str();
+        installed_marketplace_metadata_matches(self, marketplace, revision).then_some(revision)
+    }
+
     /// Selects a self-contained Git object store and the commit Codex installed from this source.
     pub(super) fn git_reference(
         &self,

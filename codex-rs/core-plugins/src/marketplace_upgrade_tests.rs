@@ -637,3 +637,172 @@ fn run_git(repo: &Path, args: &[&str]) {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+fn versioned_marketplace(home: &Path, repo: &Path) -> impl Fn(PluginGitMode) -> usize + use<> {
+    init_marketplace_repo(repo, "demo");
+    run_git(repo, &["config", "uploadpack.allowFilter", "true"]);
+    let config = format!(
+        "[marketplaces.demo]\nsource_type = 'git'\nsource = {:?}\n",
+        repo.to_str().unwrap()
+    );
+    std::fs::write(home.join(CONFIG_TOML_FILE), config).unwrap();
+    let reload = config_reloader(home);
+    let home = home.to_path_buf();
+    move |mode| {
+        let result = upgrade_configured_git_marketplaces_with_mode(
+            &home,
+            &reload().unwrap(),
+            None,
+            mode,
+            &reload,
+        );
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        result.upgraded_roots.len()
+    }
+}
+
+#[test]
+fn automatic_upgrades_follow_release_versions_and_manual_upgrades_follow_commits() {
+    let home = TempDir::new().unwrap();
+    let source = TempDir::new().unwrap();
+    let repo = source.path();
+    let upgrade = versioned_marketplace(home.path(), repo);
+    let file = "plugins/foo/.codex-plugin/plugin.json";
+    std::fs::create_dir_all(repo.join("plugins/foo/.codex-plugin")).unwrap();
+    let publish = |market: &str, entry: &str, plugin: &str, note: &str| {
+        let catalog = serde_json::json!({
+            "name": "demo",
+            "metadata": {"version": market},
+            "plugins": [{
+                "name": "foo",
+                "source": {"source": "local", "path": "./plugins/foo"},
+                "version": entry
+            }]
+        });
+        std::fs::write(
+            repo.join(".agents/plugins/marketplace.json"),
+            catalog.to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join(file),
+            format!(r#"{{"name":"foo","version":"{plugin}","description":"{note}"}}"#),
+        )
+        .unwrap();
+        std::fs::write(repo.join("unrelated"), note).unwrap();
+        run_git(repo, &["add", "."]);
+        run_git(repo, &["commit", "-m", note]);
+    };
+    let install = marketplace_install_root(home.path());
+    let staging = install.join(".staging");
+    let installed_file = install.join("demo/unrelated");
+    let automatic = PluginGitMode::Automatic;
+    publish("1", "1", "1", "original");
+    assert_eq!(upgrade(automatic), 1);
+    std::fs::remove_dir(&staging).unwrap();
+
+    publish("1", "1", "1", "same release");
+    assert_eq!(upgrade(automatic), 0);
+    assert!(!staging.exists(), "should not have staged a clone");
+    assert_eq!(
+        std::fs::read_to_string(&installed_file).unwrap(),
+        "original"
+    );
+    assert!(
+        home.path()
+            .join("cache/marketplaces/demo.versions")
+            .exists()
+    );
+    assert_eq!(upgrade(automatic), 0);
+    assert_eq!(upgrade(PluginGitMode::Manual), 1);
+    assert_eq!(
+        std::fs::read_to_string(&installed_file).unwrap(),
+        "same release"
+    );
+
+    publish("1", "1", "2", "plugin manifest bump");
+    assert_eq!(upgrade(automatic), 1);
+    publish("1", "2", "2", "catalog entry bump");
+    assert_eq!(upgrade(automatic), 1);
+    publish("2", "2", "2", "marketplace bump");
+    assert_eq!(upgrade(automatic), 1);
+    assert_eq!(
+        std::fs::read_to_string(installed_file).unwrap(),
+        "marketplace bump"
+    );
+}
+
+#[test]
+fn plugin_only_releases_and_membership_changes_refresh_the_catalog() {
+    let home = TempDir::new().unwrap();
+    let source = TempDir::new().unwrap();
+    let repo = source.path();
+    let upgrade = versioned_marketplace(home.path(), repo);
+    let catalog = repo.join(".agents/plugins/marketplace.json");
+    let plugin = repo.join("plugins/foo/.claude-plugin");
+    std::fs::create_dir_all(&plugin).unwrap();
+    let publish = |message: &str| {
+        run_git(repo, &["add", "."]);
+        run_git(repo, &["commit", "-m", message]);
+        upgrade(PluginGitMode::Automatic)
+    };
+    std::fs::write(
+        &catalog,
+        r#"{"name":"demo","plugins":[{"name":"foo","source":"./plugins/foo"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        plugin.join("plugin.json"),
+        r#"{"name":"foo","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    assert_eq!(publish("install"), 1);
+    std::fs::write(repo.join("unrelated"), "application change").unwrap();
+    assert_eq!(publish("unrelated commit"), 0);
+
+    // The cached decision must not mask a plugin-only release at a later SHA.
+    std::fs::write(
+        plugin.join("plugin.json"),
+        r#"{"name":"foo","version":"1.1.0"}"#,
+    )
+    .unwrap();
+    assert_eq!(publish("plugin update"), 1);
+    let expanded = serde_json::json!({
+        "name": "demo",
+        "plugins": [
+            {"name":"foo","source":"./plugins/foo"},
+            {"name":"bar","source":"./bar","version":"1"}
+        ]
+    });
+    std::fs::write(&catalog, expanded.to_string()).unwrap();
+    assert_eq!(publish("new plugin"), 1);
+    std::fs::write(&catalog, r#"{"name":"demo","plugins":[]}"#).unwrap();
+    assert_eq!(publish("remove plugins"), 1);
+    std::fs::write(repo.join("unrelated"), "legacy fallback").unwrap();
+    assert_eq!(publish("unversioned catalog"), 1);
+}
+
+#[test]
+fn shared_marketplace_version_covers_unversioned_plugins() {
+    let home = TempDir::new().unwrap();
+    let repo = TempDir::new().unwrap();
+    let upgrade = versioned_marketplace(home.path(), repo.path());
+    let publish = |version: &str, description: &str| {
+        let manifest = serde_json::json!({
+            "name": "demo",
+            "version": version,
+            "description": description,
+            "plugins": [{"name":"foo", "source":"./plugins/foo"}]
+        });
+        std::fs::write(
+            repo.path().join(".agents/plugins/marketplace.json"),
+            manifest.to_string(),
+        )
+        .unwrap();
+        run_git(repo.path(), &["commit", "-am", description]);
+        upgrade(PluginGitMode::Automatic)
+    };
+    assert_eq!(publish("1", "initial catalog"), 1);
+    assert_eq!(publish("1", "copy change"), 0);
+    assert_eq!(publish("2", "new release"), 1);
+}

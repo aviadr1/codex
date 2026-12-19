@@ -19,7 +19,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use tracing::warn;
 
-const MARKETPLACE_MANIFEST_RELATIVE_PATHS: &[&str] = &[
+pub(crate) const MARKETPLACE_MANIFEST_RELATIVE_PATHS: &[&str] = &[
     ".agents/plugins/marketplace.json",
     ".agents/plugins/api_marketplace.json",
     ".claude-plugin/marketplace.json",
